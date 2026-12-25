@@ -733,6 +733,43 @@ def parse_code(text):
 
 # ───────────────────────── Window ─────────────────────────
 
+ICON = "Rare_box_pso.png"
+
+
+def resource(name):
+    """A file shipped with the program, both from source and in the built .exe."""
+    folder = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(folder, name)
+
+
+def set_icon(window):
+    """Use ICON for this window, its dialogs and the taskbar."""
+    import tkinter as tk
+
+    if sys.platform == "win32" and not getattr(sys, "frozen", False):
+        # Run from source, the taskbar would otherwise show Python's icon.
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("itempmt.editor")
+    try:
+        source = tk.PhotoImage(master=window, file=resource(ICON))
+        # Trim the transparent margin, then centre on a square so it isn't stretched.
+        solid = [
+            (x, y)
+            for x in range(source.width())
+            for y in range(source.height())
+            if not int(source.tk.call(source, "transparency", "get", x, y))
+        ]
+        left, top = min(x for x, _ in solid), min(y for _, y in solid)
+        right, bottom = max(x for x, _ in solid) + 1, max(y for _, y in solid) + 1
+        side = max(right - left, bottom - top)
+        icon = tk.PhotoImage(master=window, width=side, height=side)
+        x, y = (side - right + left) // 2, (side - bottom + top) // 2
+        icon.tk.call(icon, "copy", source, "-from", left, top, right, bottom, "-to", x, y)
+        window.iconphoto(True, icon)
+    except (tk.TclError, ValueError):
+        pass  # a missing or unreadable icon shouldn't stop the editor
+
 
 def run_gui(path=None):
     import tkinter as tk
@@ -741,6 +778,7 @@ def run_gui(path=None):
     class Editor(tk.Tk):
         def __init__(self):
             super().__init__()
+            set_icon(self)
             self.geometry("1400x800")
             self.pmt, self.path, self.dirty = None, None, False
             self.tables, self.trees, self.undo_stack = [], [], []
