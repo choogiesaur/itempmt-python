@@ -8,15 +8,18 @@ A mod is plain data (readable from JSON) describing new items and tweaks:
           "code": "00A300",
           "name": "Choogie's Blade",
           "names": {"French": "Lame de Choogie"},
+          "description": "A blade forged by Choogie.\nAttacks 1 enemy.",
+          "descriptions": {"French": "Une lame forgée par Choogie."},
           "fields": {"ATP min": 500, "ATP max": 600, "Max grind": 30}
         }
       ]
     }
 
 ``code`` is the 6-hex item code and places the entry in its class. ``name`` is
-used for every language unless ``names`` overrides one. ``id`` is optional; by
-default the item takes the next free ID, and its name is added to the text table
-at that index. ``fields`` are set on the new entry by their editor column names.
+used for every language unless ``names`` overrides one; ``description`` works the
+same way with per-language ``descriptions``. ``id`` is optional; by default the
+item takes the next free ID, and its name and description are added to the text
+tables at that index. ``fields`` are set on the new entry by editor column name.
 
 The suite applies a mod to a folder of extracted disc files (a "root"), then
 rebuilds an .iso/.gcm from an original image plus the patched files.
@@ -103,18 +106,24 @@ def _table_for(pmt, code):
     raise ValueError("No class on any tab accepts item %s" % code.upper())
 
 
-def _set_name_at(text, item_id, name, encoding):
-    """Make text[item_id] == name, growing the table (blank-filled) if needed."""
-    while text.name_count <= item_id:
-        text.add_name("", encoding)
-    text.set_name(item_id, name, encoding)
+def _set_entry_at(text, table, item_id, value, encoding):
+    """Make table[item_id] == value, growing the table (blank-filled) if needed.
+
+    Both names and descriptions are indexed by the item's id, so a new item at an
+    id past the end of a table needs that table grown to reach the slot.
+    """
+    while text.table_len(table) <= item_id:
+        text.append_entry(table, "", encoding)
+    text.set_entry(table, item_id, value, encoding)
 
 
-def apply_to_text(pr2_path, pr3_path, out_pr2, out_pr3, names_by_id, encoding):
-    """Write names_by_id into a Text*.pr2/.pr3 pair."""
+def apply_to_text(pr2_path, pr3_path, out_pr2, out_pr3, names_by_id, descs_by_id, encoding):
+    """Write names and descriptions (each {id: text}) into a Text*.pr2/.pr3 pair."""
     text = Pr2Text.load(open(pr2_path, "rb").read(), open(pr3_path, "rb").read())
     for item_id, name in names_by_id.items():
-        _set_name_at(text, item_id, name, encoding)
+        _set_entry_at(text, Pr2Text.NAMES, item_id, name, encoding)
+    for item_id, desc in descs_by_id.items():
+        _set_entry_at(text, Pr2Text.DESCRIPTIONS, item_id, desc, encoding)
     pr2_bytes, pr3_bytes = text.save()
     with open(out_pr2, "wb") as f:
         f.write(pr2_bytes)
@@ -146,19 +155,81 @@ def apply_to_root(root_dir, mod, out_dir=None, languages=LANGUAGES):
         if not (os.path.exists(pr2) and os.path.exists(pr3)):
             continue
         encoding = "cp932" if language == "Japanese" else "cp1252"
-        names_by_id = {}
+        names_by_id, descs_by_id = {}, {}
         for item in mod.get("items", []):
             code = parse_code(item["code"]).hex().upper()
             name = item.get("names", {}).get(language, item.get("name"))
             if name:
                 names_by_id[ids[code]] = name
-        if not names_by_id:
+            desc = item.get("descriptions", {}).get(language, item.get("description"))
+            if desc:
+                descs_by_id[ids[code]] = desc
+        if not (names_by_id or descs_by_id):
             continue
         o2 = os.path.join(out_dir, "Text%s.pr2" % language)
         o3 = os.path.join(out_dir, "Text%s.pr3" % language)
-        apply_to_text(pr2, pr3, o2, o3, names_by_id, encoding)
+        apply_to_text(pr2, pr3, o2, o3, names_by_id, descs_by_id, encoding)
         changed += [o2, o3]
     return changed
+
+
+TEXT_FILES = [
+    "Text%s.%s" % (lang, ext) for lang in LANGUAGES for ext in ("pr2", "pr3")
+]
+ITEM_FILES = ["ItemPMT.prs"] + TEXT_FILES
+
+
+def extract_named(image, names, out_dir):
+    """Extract specific disc files (matched by base name) into out_dir.
+
+    Returns the base names that were found and written.
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    by_name = {}
+    for entry in image.files():
+        by_name.setdefault(os.path.basename(entry.path), entry)
+    found = []
+    for name in names:
+        if name in by_name:
+            image.extract(by_name[name], os.path.join(out_dir, name))
+            found.append(name)
+    return found
+
+
+def build_modded_disc(src_iso, out_iso, pmt_bytes, names_by_id, descs_by_id,
+                      languages=LANGUAGES, progress=None):
+    """Write a modded disc from an already-edited ItemPMT and text overrides.
+
+    ``pmt_bytes`` is the decompressed ItemPMT the editor holds in memory.
+    ``names_by_id`` and ``descs_by_id`` are ``{item_id: text}`` applied to every
+    language (the editor keeps one string per item). Only files that exist on the
+    source disc are patched; the original image is left untouched.
+    """
+    import tempfile
+
+    from .disc import GameCubeImage
+
+    image = GameCubeImage(src_iso)
+    with tempfile.TemporaryDirectory(prefix="psomod-") as work:
+        found = extract_named(image, ITEM_FILES, work)
+        patched = {}
+        if "ItemPMT.prs" in found or pmt_bytes is not None:
+            pmt_path = os.path.join(work, "ItemPMT.prs")
+            with open(pmt_path, "wb") as f:
+                f.write(prs_compress(bytes(pmt_bytes)))
+            patched["ItemPMT.prs"] = pmt_path
+        for language in languages:
+            p2, p3 = "Text%s.pr2" % language, "Text%s.pr3" % language
+            if not (p2 in found and p3 in found) or not (names_by_id or descs_by_id):
+                continue
+            encoding = "cp932" if language == "Japanese" else "cp1252"
+            apply_to_text(os.path.join(work, p2), os.path.join(work, p3),
+                          os.path.join(work, p2), os.path.join(work, p3),
+                          names_by_id, descs_by_id, encoding)
+            patched[p2] = os.path.join(work, p2)
+            patched[p3] = os.path.join(work, p3)
+        rebuild_iso(src_iso, out_iso, patched, progress=progress)
+        return sorted(patched)
 
 
 def rebuild_iso(src_iso, out_iso, patched, progress=None):

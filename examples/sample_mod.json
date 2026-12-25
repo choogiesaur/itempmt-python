@@ -4,6 +4,8 @@
       "code": "000108",
       "name": "Choogie Blade",
       "names": {"French": "Lame de Choogie"},
+      "description": "Choogie's signature\nblade. Hits hard\nand grinds high.\nAttacks 1 enemy.",
+      "descriptions": {"French": "La lame fétiche de\nChoogie. Frappe fort."},
       "fields": {
         "ATP min": 500,
         "ATP max": 600,

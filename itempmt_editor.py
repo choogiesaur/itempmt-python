@@ -12,7 +12,14 @@ Structure layouts follow newserv's ItemParameterTable.cc by fuzziqersoftware.
 import os
 import sys
 
-from psomod import ItemNames, ItemPMT, parse_code, prs_compress, prs_decompress
+from psomod import (
+    ItemDescriptions,
+    ItemNames,
+    ItemPMT,
+    parse_code,
+    prs_compress,
+    prs_decompress,
+)
 from psomod.itempmt import HELP
 
 
@@ -68,6 +75,7 @@ def run_gui(path=None):
             self.pmt, self.path, self.dirty = None, None, False
             self.tables, self.trees, self.undo_stack = [], [], []
             self.names = ItemNames()
+            self.descs = ItemDescriptions()
             self.editor = None
 
             menu = tk.Menu(self)
@@ -77,6 +85,9 @@ def run_gui(path=None):
             file_menu.add_command(label="Save as…", command=self.save_as)
             file_menu.add_command(label="Load item names…", command=self.load_names)
             file_menu.add_command(label="Import name list…", command=self.import_names)
+            file_menu.add_separator()
+            file_menu.add_command(label="Build modded disc…", command=self.build_disc)
+            file_menu.add_separator()
             file_menu.add_command(label="Exit", command=self.quit_checked)
             menu.add_cascade(label="File", menu=file_menu)
             self.config(menu=menu)
@@ -92,6 +103,7 @@ def run_gui(path=None):
                 ("Add item", self.add_item),
                 ("Add row", self.add_row),
                 ("Name item", self.name_item),
+                ("Describe item", self.describe_item),
                 ("Edit raw hex", self.raw_hex),
                 ("Undo", self.undo),
             ):
@@ -149,11 +161,12 @@ def run_gui(path=None):
                     pmt = ItemPMT(f.read())
                 pmt.tables()  # fail now, not halfway through building the window
                 names = ItemNames(name)
+                descs = ItemDescriptions(name)
             except Exception as error:
                 messagebox.showerror("Could not open", str(error))
                 return
             self.pmt, self.path, self.dirty, self.undo_stack = pmt, name, False, []
-            self.names = names
+            self.names, self.descs = names, descs
             self.rebuild()
             self.retitle()
             self.status["text"] = names.describe()
@@ -194,11 +207,16 @@ def run_gui(path=None):
                 self.path = name
                 self.save()
                 self.save_names()
+                self.save_descs()
 
         # ── names ──
         def save_names(self):
             if self.path:
                 self.names.save(self.path)
+
+        def save_descs(self):
+            if self.path:
+                self.descs.save(self.path)
 
         def load_names(self):
             self.commit()
@@ -252,6 +270,62 @@ def run_gui(path=None):
                     self.save_names()
                     self.refresh()
 
+        def describe_item(self):
+            table, row = self.selected()
+            if row and row.code:
+                self.edit_description(row)
+            else:
+                self.status["text"] = "Select a named item first, then Describe item."
+
+        def edit_description(self, row):
+            """Pop up a multi-line editor for the item's description."""
+            item_id = self.pmt.u32(row.offset)
+            current = self.item_desc(row)
+            top = tk.Toplevel(self)
+            top.title("Description for %s" % row.code)
+            top.transient(self)
+            set_icon(top)
+            ttk.Label(
+                top,
+                justify="left",
+                padding=(10, 8, 10, 4),
+                text="Item %s (id %d). Press Enter for a line break; the game wraps\n"
+                "long lines on its own, so keep each line short." % (row.code, item_id),
+            ).pack(anchor="w")
+            text = tk.Text(top, width=46, height=8, wrap="word")
+            text.insert("1.0", current)
+            text.pack(fill="both", expand=True, padx=10)
+            text.focus_set()
+            bar = ttk.Frame(top, padding=8)
+            bar.pack(fill="x")
+
+            def apply_desc():
+                new = text.get("1.0", "end-1c")
+                if new != current:
+                    self.names_dirty_note()
+                    self.descs.set(row.code, new)
+                    self.save_descs()
+                    self.refresh()
+                top.destroy()
+
+            ttk.Button(bar, text="Save", command=apply_desc).pack(side="right")
+            ttk.Button(bar, text="Cancel", command=top.destroy).pack(side="right", padx=4)
+            ttk.Button(
+                bar, text="Reset to game text",
+                command=lambda: (text.delete("1.0", "end"),
+                                 text.insert("1.0", self.descs.by_id[item_id]
+                                             if item_id < len(self.descs.by_id) else "")),
+            ).pack(side="left")
+            top.bind("<Escape>", lambda e: top.destroy())
+            top.bind("<Control-Return>", lambda e: apply_desc())
+            top.grab_set()
+
+        def names_dirty_note(self):
+            self.status["text"] = (
+                "Name/description overrides are saved beside the file; "
+                "use File ▸ Build modded disc to write them into a game ISO."
+            )
+
         # ── grid ──
         def rebuild(self):
             current = self.picker.curselection()
@@ -269,12 +343,19 @@ def run_gui(path=None):
         def columns(self, table):
             names = [f[0] for f in table.rows[0].fields] if table.rows else []
             if table.rows and table.rows[0].code and names[0] == "ID":
-                names = ["Name"] + names + ["Stars"]
+                names = ["Name"] + names + ["Stars", "Description"]
             return names
 
         def item_name(self, row):
             # Every table with named items starts with the item's ID.
             return self.names.get(row.code, self.pmt.u32(row.offset))
+
+        def item_desc(self, row):
+            return self.descs.get(row.code, self.pmt.u32(row.offset))
+
+        def desc_preview(self, row):
+            text = " ".join(self.item_desc(row).split())
+            return (text[:60] + "…") if len(text) > 60 else text
 
         def values(self, table, row):
             out = [self.pmt.read(row.offset + off, kind) for _, off, kind in row.fields]
@@ -284,6 +365,7 @@ def run_gui(path=None):
                     [self.item_name(row)]
                     + out
                     + ["-" if star is None else self.pmt.read(star, "u8")]
+                    + [self.desc_preview(row)]
                 )
             return out
 
@@ -311,7 +393,7 @@ def run_gui(path=None):
                 )
                 tree.column(
                     name,
-                    width=160 if name == "Name" else max(70, len(name) * 9),
+                    width={"Name": 160, "Description": 320}.get(name, max(70, len(name) * 9)),
                     stretch=False,
                     anchor="w",
                 )
@@ -365,6 +447,10 @@ def run_gui(path=None):
                 return
             table, _ = self.selected()
             row, name = table.rows[int(item)], tree["columns"][int(column[1:]) - 1]
+            if name == "Description":
+                if row.code:
+                    self.edit_description(row)
+                return
             box = tree.bbox(item, column)
             if not box:
                 return
@@ -513,6 +599,81 @@ def run_gui(path=None):
 
             if self.change(apply):
                 self.refresh()
+
+        # ── build a modded disc ──
+        def overrides_by_id(self):
+            """The name/description overrides the user set, keyed by item id."""
+            names, descs = {}, {}
+            for table in self.tables:
+                for row in table.rows:
+                    if not row.code or not row.fields or row.fields[0][0] != "ID":
+                        continue
+                    item_id = self.pmt.u32(row.offset)
+                    if row.code in self.names.custom:
+                        names[item_id] = self.names.custom[row.code]
+                    if row.code in self.descs.custom:
+                        descs[item_id] = self.descs.custom[row.code]
+            return names, descs
+
+        def build_disc(self):
+            """Write the edited ItemPMT + text overrides into a copy of a game ISO."""
+            self.commit()
+            if not self.pmt:
+                self.status["text"] = "Open an ItemPMT first."
+                return
+            src = filedialog.askopenfilename(
+                title="Source game disc (will not be changed)",
+                filetypes=[("GameCube image", "*.iso *.gcm"), ("All files", "*.*")],
+            )
+            if not src:
+                return
+            out = filedialog.asksaveasfilename(
+                title="Save modded disc as",
+                defaultextension=".iso",
+                filetypes=[("GameCube image", "*.iso *.gcm"), ("All files", "*.*")],
+            )
+            if not out:
+                return
+            if os.path.abspath(out) == os.path.abspath(src):
+                messagebox.showerror(
+                    "Choose another file", "The output must differ from the source disc."
+                )
+                return
+            names, descs = self.overrides_by_id()
+            pmt_bytes = bytes(self.pmt.data)
+
+            win = tk.Toplevel(self)
+            win.title("Building modded disc")
+            win.transient(self)
+            win.resizable(False, False)
+            set_icon(win)
+            ttk.Label(win, padding=(14, 12, 14, 6), text="Writing %s …" % os.path.basename(out)).pack(
+                anchor="w"
+            )
+            bar = ttk.Progressbar(win, length=360, mode="determinate", maximum=100)
+            bar.pack(padx=14, pady=(0, 14))
+            win.grab_set()
+            win.update()
+
+            def progress(_path, done, total):
+                bar["value"] = done * 100 // total if total else 0
+                win.update()
+
+            try:
+                from psomod import mod as modlib
+
+                modlib.build_modded_disc(src, out, pmt_bytes, names, descs, progress=progress)
+            except Exception as error:
+                win.destroy()
+                messagebox.showerror("Could not build disc", str(error))
+                return
+            win.destroy()
+            self.status["text"] = "Built modded disc: %s" % out
+            messagebox.showinfo(
+                "Modded disc ready",
+                "Wrote %s\n\n%d name and %d description change(s) baked in."
+                % (out, len(names), len(descs)),
+            )
 
     app = Editor()
     if path:

@@ -102,11 +102,39 @@ class TextTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             text.save()  # writing does need it
 
+    def test_read_descriptions(self):
+        descs = Pr2Text.load(self.pr2).descriptions()
+        self.assertGreater(len(descs), 700)
+        self.assertIn("Photon blade", descs[148])  # Saber's description
+
+    def test_set_description(self):
+        text = Pr2Text.load(self.pr2, self.pr3)
+        before = text.descriptions()
+        text.set_description(148, "A line.\nAnother line.")
+        out = self.reload(text)
+        self.assertEqual(out.get_description(148), "A line.\nAnother line.")
+        self.assertEqual(out.names(), self.names)  # names table untouched
+        self.assertEqual([d for i, d in enumerate(out.descriptions()) if i != 148],
+                         [d for i, d in enumerate(before) if i != 148])
+
+    def test_grow_description_for_new_id(self):
+        text = Pr2Text.load(self.pr2, self.pr3)
+        new_id = text.add_name("Brand New")  # id past the description table's end
+        self.assertGreater(new_id, text.description_count)
+        while text.description_count <= new_id:
+            text.add_description("")
+        text.set_description(new_id, "Fresh description.")
+        out = self.reload(text)
+        self.assertEqual(out.names()[new_id], "Brand New")
+        self.assertEqual(out.get_description(new_id), "Fresh description.")
+
 
 @needs_root
 class ModTests(unittest.TestCase):
     SPEC = {"items": [{"code": "000108", "name": "Test Blade",
                        "names": {"French": "Lame Test"},
+                       "description": "A blade for testing.\nAttacks 1 enemy.",
+                       "descriptions": {"French": "Une lame de test."},
                        "fields": {"ATP min": 999, "Max grind": 50}}]}
 
     def test_apply_to_root(self):
@@ -126,10 +154,12 @@ class ModTests(unittest.TestCase):
             fields = {n: pmt.read(row.offset + o, k) for n, o, k in row.fields}
             self.assertEqual(fields["ATP min"], "999")
 
-            en = Pr2Text.load(open(os.path.join(work, "TextEnglish.pr2"), "rb").read()).names()
-            self.assertEqual(en[new_id], "Test Blade")
-            fr = Pr2Text.load(open(os.path.join(work, "TextFrench.pr2"), "rb").read()).names()
-            self.assertEqual(fr[new_id], "Lame Test")
+            en = Pr2Text.load(open(os.path.join(work, "TextEnglish.pr2"), "rb").read())
+            self.assertEqual(en.names()[new_id], "Test Blade")
+            self.assertEqual(en.get_description(new_id), "A blade for testing.\nAttacks 1 enemy.")
+            fr = Pr2Text.load(open(os.path.join(work, "TextFrench.pr2"), "rb").read())
+            self.assertEqual(fr.names()[new_id], "Lame Test")
+            self.assertEqual(fr.get_description(new_id), "Une lame de test.")
 
 
 if __name__ == "__main__":

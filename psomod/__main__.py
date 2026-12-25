@@ -1,6 +1,7 @@
 """Command line for the PSO item-mod suite.
 
-    python -m psomod names   TextEnglish.pr2
+    python -m psomod names         TextEnglish.pr2
+    python -m psomod descriptions  TextEnglish.pr2
     python -m psomod extract  game.iso  root/
     python -m psomod apply    root/  mymod.json
     python -m psomod build-iso game.iso root/ game-modded.iso
@@ -16,25 +17,8 @@ import tempfile
 
 from . import mod as modlib
 from .disc import GameCubeImage
-from .names import pr2_item_names
-
-ITEM_FILES = ["ItemPMT.prs"] + [
-    "Text%s.%s" % (lang, ext) for lang in modlib.LANGUAGES for ext in ("pr2", "pr3")
-]
-
-
-def _extract_named(image, names, out_dir):
-    """Extract specific disc files (by base name) into out_dir; return those found."""
-    os.makedirs(out_dir, exist_ok=True)
-    by_name = {}
-    for entry in image.files():
-        by_name.setdefault(os.path.basename(entry.path), entry)
-    found = []
-    for name in names:
-        if name in by_name:
-            image.extract(by_name[name], os.path.join(out_dir, name))
-            found.append(name)
-    return found
+from .mod import ITEM_FILES, extract_named
+from .names import pr2_item_descriptions, pr2_item_names
 
 
 def cmd_names(args):
@@ -43,6 +27,14 @@ def cmd_names(args):
     for i, name in enumerate(names):
         print("%4d  %s" % (i, name))
     print("\n%d item names." % len(names))
+
+
+def cmd_descriptions(args):
+    enc = "cp932" if "japanese" in os.path.basename(args.pr2).lower() else "cp1252"
+    descs = pr2_item_descriptions(open(args.pr2, "rb").read(), enc)
+    for i, desc in enumerate(descs):
+        print("%4d  %s" % (i, desc.replace("\n", "\\n")))
+    print("\n%d item descriptions." % len(descs))
 
 
 def cmd_extract(args):
@@ -75,7 +67,7 @@ def cmd_mod(args):
     spec = modlib.load_mod(args.mod)
     image = GameCubeImage(args.iso)
     with tempfile.TemporaryDirectory(prefix="psomod-") as work:
-        found = _extract_named(image, ITEM_FILES, work)
+        found = extract_named(image, ITEM_FILES, work)
         if "ItemPMT.prs" not in found:
             sys.exit("This disc has no ItemPMT.prs; is it PSO Episode I&II?")
         changed = modlib.apply_to_root(work, spec)
@@ -105,6 +97,10 @@ def main(argv=None):
     p = sub.add_parser("names", help="list item names in a Text*.pr2")
     p.add_argument("pr2")
     p.set_defaults(func=cmd_names)
+
+    p = sub.add_parser("descriptions", help="list item descriptions in a Text*.pr2")
+    p.add_argument("pr2")
+    p.set_defaults(func=cmd_descriptions)
 
     p = sub.add_parser("extract", help="extract a disc image to a folder")
     p.add_argument("iso")

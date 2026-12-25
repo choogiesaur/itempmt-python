@@ -6,13 +6,15 @@ directory that lists where each array starts. The matching ``.pr3`` is the
 relocation table — the sorted list of every word in the ``.pr2`` that holds a
 pointer, stored as cumulative ``/4`` deltas behind a small header.
 
-Item names are the first array (table 0). This module edits names and adds new
-ones; every other table (descriptions, menus, …) is carried through untouched by
-relocating it, so the file stays valid whatever its other contents are.
+Item names are the first array (table 0) and item descriptions the second (table
+1); the game reads both by the item's PMT ``id`` field. This module edits either
+by index and can grow either; every other table (menus, …) is carried through
+untouched by relocating it, so the file stays valid whatever its contents are.
 
     text = Pr2Text.load(open("TextEnglish.pr2", "rb").read(),
                         open("TextEnglish.pr3", "rb").read())
     text.set_name(0x100, "My Saber")
+    text.set_description(0x100, "A blade that is mine.\nAttacks 1 enemy.")
     new_id = text.add_name("Brand New Item")
     pr2_bytes, pr3_bytes = text.save()
 """
@@ -77,7 +79,13 @@ class Pr2Text:
         pr3 = crypto.encrypt(len(d3), prs_compress(d3), pr3_seed)
         return pr2, pr3
 
-    # ── the names table (table 0) ──
+    # ── tables ──
+    # The game reads both of these by the item's PMT ``id`` field: table 0 is the
+    # item names (get_text_collection), table 1 the descriptions
+    # (get_item_description_text). They are parallel arrays indexed by the same id.
+    NAMES = 0
+    DESCRIPTIONS = 1
+
     def _u32(self, offset):
         return struct.unpack_from(">I", self.data, offset)[0]
 
@@ -85,29 +93,37 @@ class Pr2Text:
     def _directory(self):
         return self._u32(len(self.data) - 4)
 
-    @property
-    def names_start(self):
-        return self._u32(self._directory)
+    def _table_starts(self):
+        """Every table-start pointer the directory lists, in directory order."""
+        directory = self._directory
+        count = (len(self.data) - 4 - directory) // 4
+        return [self._u32(directory + k * 4) for k in range(count)]
 
-    @property
-    def names_end(self):
-        return self._u32(self._directory + 4)
+    def table_start(self, table):
+        return self._u32(self._directory + table * 4)
 
-    @property
-    def name_count(self):
-        return (self.names_end - self.names_start) // 4
+    def _table_end(self, table):
+        """A table runs from its start up to wherever the next table begins."""
+        start = self.table_start(table)
+        later = [s for s in self._table_starts() if s > start] + [self._directory]
+        return min(later)
+
+    def table_len(self, table):
+        return (self._table_end(table) - self.table_start(table)) // 4
 
     def _string_at(self, offset, encoding):
         end = self.data.index(b"\0", offset)
         return self.data[offset:end].decode(encoding, "replace")
 
-    def get_name(self, index, encoding="cp1252"):
-        if not 0 <= index < self.name_count:
-            raise IndexError("Item name %d is outside the table (0..%d)" % (index, self.name_count - 1))
-        return self._string_at(self._u32(self.names_start + index * 4), encoding)
+    def get_entry(self, table, index, encoding="cp1252"):
+        count = self.table_len(table)
+        if not 0 <= index < count:
+            raise IndexError("Entry %d is outside table %d (0..%d)" % (index, table, count - 1))
+        return self._string_at(self._u32(self.table_start(table) + index * 4), encoding)
 
-    def names(self, encoding="cp1252"):
-        return [self.get_name(i, encoding) for i in range(self.name_count)]
+    def entries(self, table, encoding="cp1252"):
+        start, count = self.table_start(table), self.table_len(table)
+        return [self._string_at(self._u32(start + i * 4), encoding) for i in range(count)]
 
     # ── editing ──
     def _pool_end(self):
@@ -132,28 +148,71 @@ class Pr2Text:
             [loc + delta if loc >= at else loc for loc in self.locations] + list(new_pointer_locations)
         )
 
+    def _string_blob(self, text, encoding):
+        blob = text.encode(encoding) + b"\0"
+        return blob + bytes(-len(blob) % 4)
+
     def _add_string(self, text, encoding):
         """Append a string to the pool and return the offset it landed at."""
         at = self._pool_end()
-        blob = text.encode(encoding) + b"\0"
-        blob += bytes(-len(blob) % 4)
-        self._insert(at, blob)
+        self._insert(at, self._string_blob(text, encoding))
         return at
 
-    def set_name(self, index, text, encoding="cp1252"):
-        """Point item name ``index`` at a fresh copy of ``text``."""
-        if not 0 <= index < self.name_count:
-            raise IndexError("Item name %d is outside the table (0..%d)" % (index, self.name_count - 1))
-        slot = self.names_start + index * 4  # read before the pool grows under us
-        shift = len(text.encode(encoding) + b"\0")
-        shift += -shift % 4
+    def set_entry(self, table, index, text, encoding="cp1252"):
+        """Point entry ``index`` of ``table`` at a fresh copy of ``text``."""
+        count = self.table_len(table)
+        if not 0 <= index < count:
+            raise IndexError("Entry %d is outside table %d (0..%d)" % (index, table, count - 1))
+        slot = self.table_start(table) + index * 4  # read before the pool grows under us
+        shift = len(self._string_blob(text, encoding))
         offset = self._add_string(text, encoding)
         struct.pack_into(">I", self.data, slot + shift, offset)
 
-    def add_name(self, text, encoding="cp1252"):
-        """Grow the names table by one entry for ``text``; return its new index."""
-        index = self.name_count
+    def append_entry(self, table, text, encoding="cp1252"):
+        """Grow ``table`` by one entry for ``text``; return its new index."""
+        index = self.table_len(table)
         offset = self._add_string(text, encoding)
-        slot = self.names_end  # the table's new last slot, after the string insert
+        slot = self._table_end(table)  # the table's new last slot, after the string insert
         self._insert(slot, struct.pack(">I", offset), new_pointer_locations=[slot])
         return index
+
+    # ── names (table 0) and descriptions (table 1), by item id ──
+    @property
+    def names_start(self):
+        return self.table_start(self.NAMES)
+
+    @property
+    def names_end(self):
+        return self._table_end(self.NAMES)
+
+    @property
+    def name_count(self):
+        return self.table_len(self.NAMES)
+
+    def get_name(self, index, encoding="cp1252"):
+        return self.get_entry(self.NAMES, index, encoding)
+
+    def names(self, encoding="cp1252"):
+        return self.entries(self.NAMES, encoding)
+
+    def set_name(self, index, text, encoding="cp1252"):
+        self.set_entry(self.NAMES, index, text, encoding)
+
+    def add_name(self, text, encoding="cp1252"):
+        return self.append_entry(self.NAMES, text, encoding)
+
+    @property
+    def description_count(self):
+        return self.table_len(self.DESCRIPTIONS)
+
+    def get_description(self, index, encoding="cp1252"):
+        return self.get_entry(self.DESCRIPTIONS, index, encoding)
+
+    def descriptions(self, encoding="cp1252"):
+        return self.entries(self.DESCRIPTIONS, encoding)
+
+    def set_description(self, index, text, encoding="cp1252"):
+        self.set_entry(self.DESCRIPTIONS, index, text, encoding)
+
+    def add_description(self, text, encoding="cp1252"):
+        return self.append_entry(self.DESCRIPTIONS, text, encoding)
