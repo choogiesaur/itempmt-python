@@ -1,0 +1,16 @@
+{
+  "items": [
+    {
+      "code": "000108",
+      "name": "Choogie Blade",
+      "names": {"French": "Lame de Choogie"},
+      "fields": {
+        "ATP min": 500,
+        "ATP max": 600,
+        "ATA req": 150,
+        "Max grind": 30,
+        "Special": 5
+      }
+    }
+  ]
+}
