@@ -3,6 +3,9 @@
 
 Python 3.8+, standard library only.   python itempmt_editor.py [ItemPMT.prs]
 
+Item names are read from TextEnglish.pr2 (from the game disc) or item_names.txt
+placed next to the file being edited.
+
 Structure layouts follow newserv's ItemParameterTable.cc by fuzziqersoftware.
 """
 import json
@@ -106,6 +109,137 @@ def prs_compress(data):
     bit(1)
     out += b"\0\0"
     return bytes(out)
+
+
+# ───────────────────────── Item names ─────────────────────────
+# An item's ID is its position in the game's list of item names. The list is read
+# from a file next to the ItemPMT; the first of these that loads is used.
+
+NAME_FILES = (
+    "item_names.txt",  # one name per line, line 1 = ID 0 (the old editor's format)
+    "TextEnglish.pr2",
+    "TextFrench.pr2",
+    "TextGerman.pr2",
+    "TextSpanish.pr2",
+    "TextJapanese.pr2",
+)
+
+
+def pr2_decrypt(raw):
+    """Text*.pr2 -> (decompressed size, PRS data).
+
+    A size and a key precede the body, which is XORed with PSO's subtractive
+    generator (the "PC" cipher), one big-endian word at a time.
+    """
+    if len(raw) < 12:
+        raise ValueError("Too short to be a .pr2 file")
+    size, seed = struct.unpack_from(">II", raw)
+    state = [0] * 57
+    state[55] = state[56] = seed
+    a, b = 1, seed
+    for i in range(0x15, 0x46F, 0x15):
+        b = (b - a) & 0xFFFFFFFF
+        state[i % 55] = a
+        a, b = b, state[i % 55]
+
+    def mix():
+        for i in range(1, 56):
+            state[i] = (state[i] - state[i + 31 if i < 25 else i - 24]) & 0xFFFFFFFF
+
+    for _ in range(4):
+        mix()
+    body = raw[8:] + bytes(-len(raw) % 4)
+    out, position = bytearray(), 56
+    for (word,) in struct.iter_unpack(">I", body):
+        if position == 56:
+            mix()
+            position = 1
+        out += struct.pack(">I", word ^ state[position])
+        position += 1
+    return size, bytes(out)
+
+
+def pr2_item_names(raw, encoding="cp1252"):
+    """The item names in a GameCube Text<Language>.pr2, indexed by item ID."""
+    size, packed = pr2_decrypt(raw)
+    data = prs_decompress(packed)
+    if len(data) != size:
+        raise ValueError("This is not a GameCube .pr2 text file")
+
+    def u32(offset):
+        return struct.unpack_from(">I", data, offset)[0]
+
+    # The last word points to the list of string tables. Item names are the
+    # first table, and run up to where the second one starts.
+    tables = u32(len(data) - 4)
+    names = []
+    for ref in range(u32(tables), u32(tables + 4), 4):
+        start = u32(ref)
+        names.append(data[start : data.index(b"\0", start)].decode(encoding, "replace"))
+    return names
+
+
+class ItemNames:
+    """What to call each item.
+
+    A name the user typed (kept by item code in <file>.names.json) wins over the
+    game's name, which is looked up by item ID.
+    """
+
+    def __init__(self, pmt_path=None):
+        self.by_id, self.source, self.custom, self.problem = [], None, {}, None
+        if not pmt_path:
+            return
+        if os.path.exists(pmt_path + ".names.json"):
+            with open(pmt_path + ".names.json", encoding="utf-8") as f:
+                self.custom = json.load(f)
+        folder = os.path.dirname(os.path.abspath(pmt_path))
+        present = {name.lower(): name for name in os.listdir(folder)}
+        for name in NAME_FILES:
+            if name.lower() in present:
+                try:
+                    self.load(os.path.join(folder, present[name.lower()]))
+                    return
+                except Exception as error:  # names are optional; try the next file
+                    self.problem = "Could not read %s: %s" % (name, error)
+
+    def load(self, path):
+        """Take the game names from a .pr2 file or a one-name-per-line text file."""
+        with open(path, "rb") as f:
+            raw = f.read()
+        if path.lower().endswith(".pr2"):
+            japanese = "japanese" in os.path.basename(path).lower()
+            names = pr2_item_names(raw, "cp932" if japanese else "cp1252")
+        else:
+            names = raw.decode("utf-8-sig", "replace").splitlines()
+        if not names:
+            raise ValueError("No item names in this file")
+        self.by_id, self.source = names, os.path.basename(path)
+
+    def get(self, code, item_id):
+        if code in self.custom:
+            return self.custom[code]
+        return self.by_id[item_id] if item_id < len(self.by_id) else ""
+
+    def set(self, code, name):
+        """Override a name. A blank one goes back to the game's name."""
+        if name:
+            self.custom[code] = name
+        else:
+            self.custom.pop(code, None)
+
+    def save(self, pmt_path):
+        target = pmt_path + ".names.json"
+        if self.custom or os.path.exists(target):
+            with open(target, "w", encoding="utf-8") as f:
+                json.dump(self.custom, f, indent=1, sort_keys=True)
+
+    def describe(self):
+        if self.source:
+            text = "%d item names from %s" % (len(self.by_id), self.source)
+        else:
+            text = "No item names: put TextEnglish.pr2 or item_names.txt next to the file"
+        return text + (". " + self.problem if self.problem else "")
 
 
 # ───────────────────────── Field layouts ─────────────────────────
@@ -609,7 +743,8 @@ def run_gui(path=None):
             super().__init__()
             self.geometry("1400x800")
             self.pmt, self.path, self.dirty = None, None, False
-            self.tables, self.trees, self.undo_stack, self.names = [], [], [], {}
+            self.tables, self.trees, self.undo_stack = [], [], []
+            self.names = ItemNames()
             self.editor = None
 
             menu = tk.Menu(self)
@@ -617,6 +752,7 @@ def run_gui(path=None):
             file_menu.add_command(label="Open…", command=self.open_dialog, accelerator="Ctrl+O")
             file_menu.add_command(label="Save", command=self.save, accelerator="Ctrl+S")
             file_menu.add_command(label="Save as…", command=self.save_as)
+            file_menu.add_command(label="Load item names…", command=self.load_names)
             file_menu.add_command(label="Import name list…", command=self.import_names)
             file_menu.add_command(label="Exit", command=self.quit_checked)
             menu.add_cascade(label="File", menu=file_menu)
@@ -689,16 +825,15 @@ def run_gui(path=None):
                 with open(name, "rb") as f:
                     pmt = ItemPMT(f.read())
                 pmt.tables()  # fail now, not halfway through building the window
-                self.names = {}
-                if os.path.exists(name + ".names.json"):
-                    with open(name + ".names.json", encoding="utf-8") as f:
-                        self.names = json.load(f)
+                names = ItemNames(name)
             except Exception as error:
                 messagebox.showerror("Could not open", str(error))
                 return
             self.pmt, self.path, self.dirty, self.undo_stack = pmt, name, False, []
+            self.names = names
             self.rebuild()
             self.retitle()
+            self.status["text"] = names.describe()
 
         def save(self):
             self.commit()
@@ -739,9 +874,27 @@ def run_gui(path=None):
 
         # ── names ──
         def save_names(self):
-            if self.path and self.names:
-                with open(self.path + ".names.json", "w", encoding="utf-8") as f:
-                    json.dump(self.names, f, indent=1, sort_keys=True)
+            if self.path:
+                self.names.save(self.path)
+
+        def load_names(self):
+            self.commit()
+            if not self.pmt:
+                return
+            source = filedialog.askopenfilename(
+                title="Game text or name list",
+                filetypes=[("Item names", "*.pr2 *.txt"), ("All files", "*.*")],
+            )
+            if not source:
+                return
+            try:
+                self.names.load(source)
+            except Exception as error:
+                messagebox.showerror("Could not load names", str(error))
+                return
+            self.names.problem = None
+            self.refresh()
+            self.status["text"] = self.names.describe()
 
         def import_names(self):
             if not self.pmt:
@@ -758,7 +911,7 @@ def run_gui(path=None):
                             code = parse_code(parts[0].rstrip(",:=")).hex().upper()
                         except ValueError:
                             continue
-                        self.names[code] = parts[1].lstrip(",:= ")
+                        self.names.set(code, parts[1].lstrip(",:= "))
                         added += 1
             self.save_names()
             self.rebuild()
@@ -767,11 +920,12 @@ def run_gui(path=None):
         def name_item(self):
             table, row = self.selected()
             if row and row.code:
+                current = self.item_name(row)
                 name = simpledialog.askstring(
-                    "Name item", "Name for %s" % row.code, initialvalue=self.names.get(row.code, "")
+                    "Name item", "Name for %s" % row.code, initialvalue=current
                 )
-                if name is not None:
-                    self.names[row.code] = name
+                if name is not None and name != current:
+                    self.names.set(row.code, name)
                     self.save_names()
                     self.refresh()
 
@@ -795,12 +949,16 @@ def run_gui(path=None):
                 names = ["Name"] + names + ["Stars"]
             return names
 
+        def item_name(self, row):
+            # Every table with named items starts with the item's ID.
+            return self.names.get(row.code, self.pmt.u32(row.offset))
+
         def values(self, table, row):
             out = [self.pmt.read(row.offset + off, kind) for _, off, kind in row.fields]
             if row.code and row.fields[0][0] == "ID":
                 star = self.pmt.star_offset(row.offset)
                 out = (
-                    [self.names.get(row.code, "")]
+                    [self.item_name(row)]
                     + out
                     + ["-" if star is None else self.pmt.read(star, "u8")]
                 )
@@ -910,7 +1068,7 @@ def run_gui(path=None):
             if cancel or text == original:
                 return
             if name == "Name":
-                self.names[row.code] = text
+                self.names.set(row.code, text)
                 self.save_names()
             elif name == "Stars":
                 star = self.pmt.star_offset(row.offset)
